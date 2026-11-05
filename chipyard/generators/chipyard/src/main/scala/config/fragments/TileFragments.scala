@@ -106,8 +106,9 @@ class WithTraceArbiterMonitor extends Config((site, here, up) => {
   case TilesLocated(InSubsystem) => up(TilesLocated(InSubsystem), site) map {
     case tp: RocketTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
       traceParams = Some(tp.tileParams.traceParams.get.copy(useArbiterMonitor = true))))
-    case tp: ShuttleTileAttachParams => tp.copy(tileParams = tp.tileParams.copy(
-      traceParams = Some(tp.tileParams.traceParams.get.copy(useArbiterMonitor = true))))
+    case _: ShuttleTileAttachParams =>
+      throw new IllegalArgumentException("WithTraceArbiterMonitor is unsupported by this Shuttle dependency")
+    case other => other
   }
 })
 

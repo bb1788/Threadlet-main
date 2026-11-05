@@ -225,13 +225,20 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     final_meta_writeback.state   := Mux(request.param =/= TtoT && meta.state === TRUNK, TIP, meta.state)
     final_meta_writeback.clients := meta.clients & ~Mux(isToN(request.param), req_clientBit, 0.U)
     final_meta_writeback.hit     := true.B // chained requests are hits
-  } .elsewhen (request.control && params.control.B) { // request.prio(0)
-    when (meta.hit) {
-      final_meta_writeback.dirty   := false.B
-      final_meta_writeback.state   := INVALID
-      final_meta_writeback.clients := meta.clients & ~probes_toN
+  } .elsewhen (request.control && params.control.B) {
+    val flushPinned =
+      meta.hit &&
+      (meta.state =/= INVALID) &&
+      params.lineInPinnedRange(meta.tag, request.set)
+
+    when (!flushPinned) {
+      when (meta.hit) {
+        final_meta_writeback.dirty   := false.B
+        final_meta_writeback.state   := INVALID
+        final_meta_writeback.clients := meta.clients & ~probes_toN
+      }
+      final_meta_writeback.hit := false.B
     }
-    final_meta_writeback.hit := false.B
   } .otherwise {
     final_meta_writeback.dirty := (meta.hit && meta.dirty) || !request.opcode(2)
     final_meta_writeback.state := Mux(req_needT,
@@ -588,7 +595,12 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     .elsewhen (new_request.control && params.control.B) { // new_request.prio(0)
       s_flush := false.B
       // Do we need to actually do something?
-      when (new_meta.hit) {
+      val flushPinned =
+        new_meta.hit &&
+        (new_meta.state =/= INVALID) &&
+        params.lineInPinnedRange(new_meta.tag, new_request.set)
+
+      when (new_meta.hit && !flushPinned) {
         s_release := false.B
         w_releaseack := false.B
         // Do we need to shoot-down inner caches?

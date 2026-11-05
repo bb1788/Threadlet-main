@@ -124,18 +124,73 @@ class Directory(params: InclusiveCacheParameters) extends Module
 
   val setQuash = bypass_valid && bypass.set === set
   val tagMatch = bypass.data.tag === tag
-  val wayMatch = bypass.way === victimWay
+  
 
   val ways = regout.map(d => d.asTypeOf(new DirectoryEntry(params)))
+  val effectiveWays = ways.zipWithIndex.map { case (w, i) =>
+    Mux(setQuash && bypass.way === i.U, bypass.data, w)
+  }
+
+  val pinnedWays = VecInit(effectiveWays.map { w =>
+    (w.state =/= INVALID) &&
+      params.lineInPinnedRange(w.tag, set)
+  })
+
+  val invalidWays = VecInit(effectiveWays.map { w =>
+    w.state === INVALID
+  })
+
+  val selectedVictimWayOH = if (params.cache.pinEnable) {
+    val allowed = ~pinnedWays.asUInt
+    val empty = invalidWays.asUInt
+    val randomAllowed = victimWayOH & allowed
+
+    assert(!ren2 || allowed.orR,
+      "LLC pin: no replaceable way in this set")
+
+    Mux(
+      empty.orR,
+      PriorityEncoderOH(empty),
+      Mux(
+        randomAllowed.orR,
+        randomAllowed,
+        PriorityEncoderOH(allowed)
+      )
+    )
+  } else {
+    victimWayOH
+  }
+
+  val selectedVictimWay = OHToUInt(selectedVictimWayOH)
+  val wayMatch = bypass.way === selectedVictimWay  
+  
   val hits = Cat(ways.zipWithIndex.map { case (w, i) =>
     w.tag === tag && w.state =/= INVALID && (!setQuash || i.U =/= bypass.way)
   }.reverse)
   val hit = hits.orR
 
-  io.result.valid := ren2
-  io.result.bits.viewAsSupertype(chiselTypeOf(bypass.data)) := Mux(hit, Mux1H(hits, ways), Mux(setQuash && (tagMatch || wayMatch), bypass.data, Mux1H(victimWayOH, ways)))
-  io.result.bits.hit := hit || (setQuash && tagMatch && bypass.data.state =/= INVALID)
-  io.result.bits.way := Mux(hit, OHToUInt(hits), Mux(setQuash && tagMatch, bypass.way, victimWay))
+   io.result.valid := ren2
+
+  io.result.bits.viewAsSupertype(chiselTypeOf(bypass.data)) :=
+    Mux(
+      hit,
+      Mux1H(hits, ways),
+      Mux(
+        setQuash && (tagMatch || wayMatch),
+        bypass.data,
+        Mux1H(selectedVictimWayOH, ways)
+      )
+    )
+
+  io.result.bits.hit :=
+    hit || (setQuash && tagMatch && bypass.data.state =/= INVALID)
+
+  io.result.bits.way :=
+    Mux(
+      hit,
+      OHToUInt(hits),
+      Mux(setQuash && tagMatch, bypass.way, selectedVictimWay)
+    )
 
   params.ccover(ren2 && setQuash && tagMatch, "DIRECTORY_HIT_BYPASS", "Bypassing write to a directory hit")
   params.ccover(ren2 && setQuash && !tagMatch && wayMatch, "DIRECTORY_EVICT_BYPASS", "Bypassing a write to a directory eviction")

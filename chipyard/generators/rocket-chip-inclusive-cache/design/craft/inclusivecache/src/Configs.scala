@@ -42,7 +42,10 @@ case class InclusiveCacheParams(
   bufInnerInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.fullC,
   bufInnerExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.flowAD,
   bufOuterInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.full,
-  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none)
+  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none,
+  pinEnable: Boolean = false,
+  pinBase: BigInt = 0,
+  pinSize: BigInt = 0)
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
 
@@ -54,7 +57,10 @@ class WithInclusiveCache(
   hintsSkipProbe: Boolean = false,
   bankedControl: Boolean = false,
   ctrlAddr: Option[Int] = Some(InclusiveCacheParameters.L2ControlAddress),
-  writeBytes: Int = 8
+  writeBytes: Int = 8,
+  pinEnable: Boolean = false,
+  pinBase: BigInt = 0,
+  pinSize: BigInt = 0
 ) extends Config((site, here, up) => {
   case InclusiveCacheKey => InclusiveCacheParams(
       sets = (capacityKB * 1024)/(site(CacheBlockBytes) * nWays * up(SubsystemBankedCoherenceKey, site).nBanks),
@@ -64,7 +70,10 @@ class WithInclusiveCache(
       portFactor = subBankingFactor,
       hintsSkipProbe = hintsSkipProbe,
       bankedControl = bankedControl,
-      ctrlAddr = ctrlAddr)
+      ctrlAddr = ctrlAddr,
+      pinEnable = pinEnable,
+      pinBase = pinBase,
+      pinSize = pinSize)
   case SubsystemBankedCoherenceKey => up(SubsystemBankedCoherenceKey, site).copy(coherenceManager = { context =>
     implicit val p = context.p
     val sbus = context.tlBusWrapperLocationMap(SBUS)
@@ -82,7 +91,10 @@ class WithInclusiveCache(
       bufInnerInterior,
       bufInnerExterior,
       bufOuterInterior,
-      bufOuterExterior) = p(InclusiveCacheKey)
+      bufOuterExterior,
+      pinEnable,
+      pinBase,
+      pinSize) = p(InclusiveCacheKey)
 
     val l2Ctrl = ctrlAddr.map { addr =>
       InclusiveCacheControlParameters(
@@ -97,7 +109,10 @@ class WithInclusiveCache(
         sets = sets,
         blockBytes = sbus.blockBytes,
         beatBytes = sbus.beatBytes,
-        hintsSkipProbe = hintsSkipProbe),
+        hintsSkipProbe = hintsSkipProbe,
+        pinEnable = pinEnable,
+        pinBase = pinBase,
+        pinSize = pinSize),
       InclusiveCacheMicroParameters(
         writeBytes = writeBytes,
         portFactor = portFactor,

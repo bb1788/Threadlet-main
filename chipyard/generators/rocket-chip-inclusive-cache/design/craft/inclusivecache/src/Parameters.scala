@@ -33,13 +33,27 @@ case class CacheParameters(
   sets:        Int,
   blockBytes:  Int,
   beatBytes:   Int, // inner
-  hintsSkipProbe: Boolean)
+  hintsSkipProbe: Boolean,
+  pinEnable: Boolean = false,
+  pinBase: BigInt = 0,
+  pinSize: BigInt = 0)
 {
   require (ways > 0)
   require (sets > 0)
   require (blockBytes > 0 && isPow2(blockBytes))
   require (beatBytes > 0 && isPow2(beatBytes))
   require (blockBytes >= beatBytes)
+
+  if (pinEnable) {
+    require(pinBase >= 0,
+      "LLC pin base must be non-negative")
+    require(pinSize > 0,
+      "LLC pin size must be positive")
+    require(pinBase % blockBytes == 0,
+      "LLC pin base must be cache-line aligned")
+    require(pinSize % blockBytes == 0,
+      "LLC pin size must be a multiple of the cache-line size")
+  }
 
   val blocks = ways * sets
   val sizeBytes = blocks * blockBytes
@@ -146,6 +160,14 @@ case class InclusiveCacheParameters(
   require (inner.manager.beatBytes <= cache.blockBytes)
   require (outer.manager.beatBytes <= cache.blockBytes)
 
+  if (cache.pinEnable) {
+    require(
+      cache.pinBase + cache.pinSize <=
+        (BigInt(1) << outer.bundle.addressBits),
+      "LLC pin range exceeds physical address width"
+    )
+  }
+
   // Require that all cached address ranges have contiguous blocks
   outer.manager.managers.flatMap(_.address).foreach { a =>
     require (a.alignment >= cache.blockBytes)
@@ -188,6 +210,24 @@ case class InclusiveCacheParameters(
 
   require (tagBits > 0)
   require (offsetBits > 0)
+
+  if (cache.pinEnable) {
+    val lowBits = offsetBits + setBits
+
+    require(
+      addressMapping.take(lowBits) == (0 until lowBits).toList,
+      "LLC pin currently requires contiguous low address bits for offset and set"
+    )
+
+    val pinLines = cache.pinSize / cache.blockBytes
+    val maxPinnedPerSet =
+      (pinLines + cache.sets - 1) / cache.sets
+
+    require(
+      maxPinnedPerSet <= cache.ways - 1,
+      "LLC pin range must leave at least one replaceable way per set"
+    )
+  }
 
   val innerBeatBits = (offsetBits - log2Ceil(inner.manager.beatBytes)) max 1
   val outerBeatBits = (offsetBits - log2Ceil(outer.manager.beatBytes)) max 1
@@ -247,7 +287,28 @@ case class InclusiveCacheParameters(
     }
     expanded | Mux1H(mux)
   }
+  def inPinnedRange(paddr: UInt): Bool = {
+    if (cache.pinEnable) {
+      val compareBits =
+        math.max(paddr.getWidth, outer.bundle.addressBits) + 1
+      val addr = paddr.pad(compareBits)
+      val base = cache.pinBase.U(compareBits.W)
+      val end = (cache.pinBase + cache.pinSize).U(compareBits.W)
 
+      (addr >= base) && (addr < end)
+    } else {
+      false.B
+    }
+  }
+  def lineInPinnedRange(tag: UInt, set: UInt): Bool = {
+    if (cache.pinEnable) {
+      val expanded = expandAddress(tag, set, 0.U)
+      val paddr = restoreAddress(expanded)
+      inPinnedRange(paddr)
+    } else {
+      false.B
+    }
+  }
   def dirReg[T <: Data](x: T, en: Bool = true.B): T = {
     if (micro.dirReg) RegEnable(x, en) else x
   }
