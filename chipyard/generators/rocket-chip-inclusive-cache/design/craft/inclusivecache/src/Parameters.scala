@@ -36,7 +36,8 @@ case class CacheParameters(
   hintsSkipProbe: Boolean,
   pinEnable: Boolean = false,
   pinBase: BigInt = 0,
-  pinSize: BigInt = 0)
+  pinSize: BigInt = 0,
+  tagBits: Int = 0)
 {
   require (ways > 0)
   require (sets > 0)

@@ -41,6 +41,7 @@ class SourceDHazard(params: InclusiveCacheParameters) extends InclusiveCacheBund
 class PutBufferACEntry(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
   val data = UInt(params.inner.bundle.dataBits.W)
+  val dtag = UInt((math.max(1, (params.inner.manager.beatBytes / 8) * params.cache.tagBits)).W)
   val mask = UInt((params.inner.bundle.dataBits/8).W)
   val corrupt = Bool()
 }
@@ -89,10 +90,11 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val s1_x_bypass = Wire(UInt((beatBytes/writeBytes).W)) // might go from high=>low during stall
   val s1_latch_bypass = RegNext(!(busy || io.req.valid) || s2_ready)
   val s1_bypass = Mux(s1_latch_bypass, s1_x_bypass, RegEnable(s1_x_bypass, s1_latch_bypass))
-  val s1_mask = MaskGen(s1_req.offset, s1_req.size, beatBytes, writeBytes) & ~s1_bypass
+  val s1_tag_read = if (params.cache.tagBits > 0) {s1_req.prio(0) && (s1_req.opcode === Get ||s1_req.opcode === ArithmeticData ||s1_req.opcode === LogicalData ||(s1_req.opcode === AcquireBlock && s1_req.param =/= BtoT))
+      } else false.B
+  val s1_mask = Mux(s1_tag_read, ~0.U((beatBytes / writeBytes).W),MaskGen(s1_req.offset, s1_req.size, beatBytes, writeBytes) & ~s1_bypass)
   val s1_grant = (s1_req.opcode === AcquireBlock && s1_req.param === BtoT) || s1_req.opcode === AcquirePerm
-  val s1_need_r = s1_mask.orR && s1_req.prio(0) && s1_req.opcode =/= Hint && !s1_grant &&
-                  (s1_req.opcode =/= PutFullData || s1_req.size < log2Ceil(writeBytes).U )
+  val s1_need_r = s1_tag_read || (s1_mask.orR && s1_req.prio(0) && s1_req.opcode =/= Hint && !s1_grant &&(s1_req.opcode =/= PutFullData || s1_req.size < log2Ceil(writeBytes).U))
   val s1_valid_r = (busy || io.req.valid) && s1_need_r && !s1_block_r
   val s1_need_pb = Mux(s1_req.prio(0), !s1_req.opcode(2), s1_req.opcode(0)) // hasData
   val s1_single = Mux(s1_req.prio(0), s1_req.opcode === Hint || s1_grant, s1_req.opcode === Release)
@@ -158,6 +160,7 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val s2_pdata = s2_pdata_raw holdUnless s2_valid_pb
 
   s2_pdata_raw.data    := Mux(s2_req.prio(0), io.pb_beat.data, io.rel_beat.data)
+  s2_pdata_raw.dtag := Mux(s2_req.prio(0), 0.U, io.rel_beat.dtag)
   s2_pdata_raw.mask    := Mux(s2_req.prio(0), io.pb_beat.mask, ~0.U(params.inner.manager.beatBytes.W))
   s2_pdata_raw.corrupt := Mux(s2_req.prio(0), io.pb_beat.corrupt, io.rel_beat.corrupt)
 
@@ -209,7 +212,8 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   def bypass(sel: UInt, x: UInt, y: UInt) =
     (chop(sel) zip (chunk(x) zip chunk(y))) .map { case (s, (x, y)) => Mux(s, x, y) } .asUInt
   val s3_rdata = bypass(s3_bypass, s3_bypass_data, queue.io.deq.bits.data)
-
+  val s3_bypass_tag = Wire(chiselTypeOf(queue.io.deq.bits.dtag))
+  val s3_rtag = Mux(s3_bypass.orR, s3_bypass_tag, queue.io.deq.bits.dtag)
   // Lookup table for response codes
   val grant = Mux(s3_req.param === BtoT, Grant, GrantData)
   val resp_opcode = VecInit(Seq(AccessAck, AccessAck, AccessAckData, AccessAckData, AccessAckData, HintAck, grant, Grant))
@@ -226,6 +230,7 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   d.bits.sink    := s3_req.sink
   d.bits.denied  := s3_req.bad
   d.bits.data    := s3_rdata
+  if (params.cache.tagBits > 0) {d.bits.user(TLDataTag) := Mux(s3_need_r, s3_rtag, 0.U)}
   d.bits.corrupt := s3_req.bad && d.bits.opcode(0)
 
   queue.io.deq.ready := s3_valid && s4_ready && s3_need_r
@@ -256,6 +261,7 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val s4_rdata = RegEnable(s3_rdata, s4_latch)
 
   val atomics = Module(new Atomics(params.inner.bundle))
+  atomics.io.a.user := 0.U.asTypeOf(atomics.io.a.user)
   atomics.io.write     := s4_req.prio(2)
   atomics.io.a.opcode  := s4_adjusted_opcode
   atomics.io.a.param   := s4_req.param
@@ -274,6 +280,8 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   io.bs_wadr.bits.beat := s4_beat
   io.bs_wadr.bits.mask := Cat(s4_pdata.mask.asBools.grouped(writeBytes).map(_.reduce(_||_)).toList.reverse)
   io.bs_wdat.data := atomics.io.data_out
+  io.bs_wdat.dtag := s4_pdata.dtag
+  io.bs_wdat.dtagWrite := s4_req.prio(2)
   assert (!(s4_full && s4_need_pb && s4_pdata.corrupt), "Data poisoning unsupported")
 
   params.ccover(io.bs_wadr.valid && !io.bs_wadr.ready, "SOURCED_4_WRITEBACK_STALL", "Data writeback stalled")
@@ -302,12 +310,15 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val s5_req  = RegEnable(s4_req,  retire)
   val s5_beat = RegEnable(s4_beat, retire)
   val s5_dat  = RegEnable(atomics.io.data_out, retire)
+  val s5_tag = RegEnable(s4_pdata.dtag, retire)
 
   val s6_req  = RegEnable(s5_req,  retire)
   val s6_beat = RegEnable(s5_beat, retire)
   val s6_dat  = RegEnable(s5_dat,  retire)
+  val s6_tag = RegEnable(s5_tag, retire)
 
   val s7_dat  = RegEnable(s6_dat,  retire)
+
 
   ////////////////////////////////////// BYPASSS //////////////////////////////////////
 
@@ -323,11 +334,17 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val pre_s5_dat  = Mux(retire,   atomics.io.data_out, s5_dat)
   val pre_s6_dat  = Mux(retire,   s5_dat,  s6_dat)
   val pre_s7_dat  = Mux(retire,   s6_dat,  s7_dat)
+  val pre_s5_tag = Mux(retire, s4_pdata.dtag, s5_tag)
+  val pre_s6_tag = Mux(retire, s5_tag, s6_tag)
   val pre_s4_full = s4_latch || (!(io.bs_wadr.ready || !s4_need_bs) && s4_full)
 
   val pre_s3_4_match  = pre_s4_req.set === pre_s3_req.set && pre_s4_req.way === pre_s3_req.way && pre_s4_beat === pre_s3_beat && pre_s4_full
   val pre_s3_5_match  = pre_s5_req.set === pre_s3_req.set && pre_s5_req.way === pre_s3_req.way && pre_s5_beat === pre_s3_beat
   val pre_s3_6_match  = pre_s6_req.set === pre_s3_req.set && pre_s6_req.way === pre_s3_req.way && pre_s6_beat === pre_s3_beat
+
+  val pre_s3_4_tag_match = pre_s3_4_match && pre_s4_req.prio(2) && pre_s4_req.opcode === ReleaseData
+  val pre_s3_5_tag_match = pre_s3_5_match && pre_s5_req.prio(2) && pre_s5_req.opcode === ReleaseData
+  val pre_s3_6_tag_match = pre_s3_6_match && pre_s6_req.prio(2) && pre_s6_req.opcode === ReleaseData
 
   val pre_s3_4_bypass = Mux(pre_s3_4_match, MaskGen(pre_s4_req.offset, pre_s4_req.size, beatBytes, writeBytes), 0.U)
   val pre_s3_5_bypass = Mux(pre_s3_5_match, MaskGen(pre_s5_req.offset, pre_s5_req.size, beatBytes, writeBytes), 0.U)
@@ -338,7 +355,16 @@ class SourceD(params: InclusiveCacheParameters) extends Module
     bypass(pre_s3_5_bypass, pre_s5_dat,
     bypass(pre_s3_6_bypass, pre_s6_dat,
                             pre_s7_dat))))
-
+  s3_bypass_tag := Mux(
+  RegNext(pre_s3_4_tag_match), s4_pdata.dtag,
+  Mux(
+    RegNext(pre_s3_5_tag_match), RegNext(pre_s5_tag),
+    Mux(
+      RegNext(pre_s3_6_tag_match), RegNext(pre_s6_tag),
+      queue.io.deq.bits.dtag
+    )
+  )
+)
   // Detect which parts of s1 will be bypassed from later pipeline stages (s1-s4)
   // Note: we also bypass from reads ahead in the pipeline to save power
   val s1_2_match  = s2_req.set === s1_req.set && s2_req.way === s1_req.way && s2_beat === s1_beat && s2_full && s2_retires

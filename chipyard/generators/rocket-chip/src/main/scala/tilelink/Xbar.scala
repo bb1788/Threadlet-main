@@ -247,7 +247,8 @@ object TLXbar
       }
 
       if (connectDOI(o).exists(x=>x)) {
-        out(o).d.squeezeAll :<>= io_out(o).d.squeezeAll
+        out(o).d.bits.user := 0.U.asTypeOf(out(o).d.bits.user)
+        out(o).d.squeezeAll.waiveAll :<>= io_out(o).d.squeezeAll.waiveAll
         out(o).d.bits.sink := io_out(o).d.bits.sink | r.start.U
       } else {
         out(o).d := DontCare

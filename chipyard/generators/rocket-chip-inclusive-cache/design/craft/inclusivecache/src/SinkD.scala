@@ -78,6 +78,13 @@ class SinkD(params: InclusiveCacheParameters) extends Module
   io.bs_adr.bits.beat := Mux(d.valid, beat, RegEnable(beat + io.bs_adr.ready.asUInt, d.valid))
   io.bs_adr.bits.mask := ~0.U(params.outerMaskBits.W)
   io.bs_dat.data      := d.bits.data
+  if (params.cache.tagBits > 0) {
+  require(d.bits.user.lift(TLDataTag).isDefined,
+    "Tag memory is enabled, but the outer D response has no dtag field")
+  io.bs_dat.dtag := d.bits.user(TLDataTag)
+  } else {
+  io.bs_dat.dtag := 0.U
+  }
 
   assert (!(d.valid && d.bits.corrupt && !d.bits.denied), "Data poisoning unsupported")
 }

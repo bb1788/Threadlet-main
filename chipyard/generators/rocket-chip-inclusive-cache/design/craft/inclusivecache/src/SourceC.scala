@@ -113,6 +113,7 @@ class SourceC(params: InclusiveCacheParameters) extends Module
   c.bits.source  := s3_req.source
   c.bits.address := params.expandAddress(s3_req.tag, s3_req.set, 0.U)
   c.bits.data    := io.bs_dat.data
+  c.bits.user.lift(TLDataTag).foreach { tag =>tag := io.bs_dat.dtag }
   c.bits.corrupt := false.B
 
   // We never accept at the front-end unless we're sure things will fit

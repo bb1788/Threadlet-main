@@ -23,7 +23,9 @@ class L1DataReadReq(implicit p: Parameters) extends L1HellaCacheBundle()(p) {
 
 class L1DataWriteReq(implicit p: Parameters) extends L1DataReadReq()(p) {
   val wmask  = Bits(rowWords.W)
+  val dtag_wmask = Bits(rowWords.W)
   val data   = Bits(encRowBits.W)
+  val dtag   = Bits(rowDataTagBits.W)
 }
 
 class L1RefillReq(implicit p: Parameters) extends L1DataReadReq()(p)
@@ -43,7 +45,7 @@ class WritebackReq(params: TLBundleParameters)(implicit p: Parameters) extends L
   val tag = Bits(tagBits.W)
   val idx = Bits(idxBits.W)
   val source = UInt(params.sourceBits.W)
-  val param = UInt(TLPermissions.cWidth.W) 
+  val param = UInt(TLPermissions.cWidth.W)
   val way_en = Bits(nWays.W)
   val voluntary = Bool()
 
@@ -74,7 +76,7 @@ class IOMSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCa
   io.req.ready := (state === s_idle)
 
   val loadgen = new LoadGen(req.size, req.signed, req.addr, grant_word, false.B, wordBytes)
- 
+
   val a_source = id.U
   val a_address = req.addr
   val a_size = req.size
@@ -233,7 +235,7 @@ class MSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
   }
   when (io.req_sec_val && io.req_sec_rdy) { // s_wb_req, s_wb_resp, s_refill_req
     //If we get a secondary miss that needs more permissions before we've sent
-    //  out the primary miss's Acquire, we can upgrade the permissions we're 
+    //  out the primary miss's Acquire, we can upgrade the permissions we're
     //  going to ask for in s_refill_req
     req.cmd := dirtier_cmd
     when (is_hit_again) {
@@ -271,7 +273,7 @@ class MSHR(id: Int)(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
   io.idx_match := (state =/= s_invalid) && idx_match
   io.refill.way_en := req.way_en
   io.refill.addr := req_block_addr | refill_address_inc
-  io.tag := req_tag 
+  io.tag := req_tag
   io.req_pri_rdy := state === s_invalid
   io.req_sec_rdy := sec_rdy && rpq.io.enq.ready
 
@@ -474,6 +476,7 @@ class WritebackUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
     val meta_read = Decoupled(new L1MetaReadReq)
     val data_req = Decoupled(new L1DataReadReq)
     val data_resp = Input(Bits(encRowBits.W))
+    val data_tag_resp = Input(Bits(rowDataTagBits.W))
     val release = Decoupled(new TLBundleC(edge.bundle))
   })
 
@@ -523,7 +526,7 @@ class WritebackUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
 
   io.data_req.valid := fire
   io.data_req.bits.way_en := req.way_en
-  io.data_req.bits.addr := (if(refillCycles > 1) 
+  io.data_req.bits.addr := (if(refillCycles > 1)
                               Cat(req.idx, data_req_cnt(log2Up(refillCycles)-1,0))
                             else req.idx) << rowOffBits
 
@@ -541,8 +544,9 @@ class WritebackUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCach
                           lgSize = lgCacheBlockBytes.U,
                           shrinkPermissions = req.param,
                           data = io.data_resp)._2
-                          
+
   io.release.bits := Mux(req.voluntary, voluntaryRelease, probeResponse)
+  if (useTagMem) {io.release.bits.user(TLDataTag) := io.data_tag_resp}
 }
 
 class ProbeUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCacheModule()(p) {
@@ -558,7 +562,7 @@ class ProbeUnit(implicit edge: TLEdgeOut, p: Parameters) extends L1HellaCacheMod
   })
 
   val (s_invalid :: s_meta_read :: s_meta_resp :: s_mshr_req ::
-       s_mshr_resp :: s_release :: s_writeback_req :: s_writeback_resp :: 
+       s_mshr_resp :: s_release :: s_writeback_req :: s_writeback_resp ::
        s_meta_write :: Nil) = Enum(9)
   val state = RegInit(s_invalid)
 
@@ -651,6 +655,7 @@ class DataArray(implicit p: Parameters) extends L1HellaCacheModule()(p) {
     val read = Flipped(Decoupled(new L1DataReadReq))
     val write = Flipped(Decoupled(new L1DataWriteReq))
     val resp = Output(Vec(nWays, Bits(encRowBits.W)))
+    val resp_dtag = Output(Vec(nWays, Bits(rowDataTagBits.W)))
   })
 
   val waddr = io.write.bits.addr >> rowOffBits
@@ -698,7 +703,29 @@ class DataArray(implicit p: Parameters) extends L1HellaCacheModule()(p) {
       io.resp(w) := array.read(raddr, io.read.bits.way_en(w) && io.read.valid).asUInt
     }
   }
+  if (useTagMem) {
+    for (w <- 0 until nWays) {
+      val dtagArray = DescribedSRAM(
+        name = s"dtag_array_$w",
+        desc = "DCache data tag array",
+        size = nSets * refillCycles,
+        data = Vec(rowWords, Bits(dataTagBits.W))
+      )
 
+      val writeTags = VecInit.tabulate(rowWords) { i =>
+        io.write.bits.dtag((i + 1) * dataTagBits - 1, i * dataTagBits)
+      }
+
+      when (io.write.valid && io.write.bits.way_en(w)) {
+        dtagArray.write(waddr, writeTags, io.write.bits.dtag_wmask.asBools)
+      }
+
+      io.resp_dtag(w) :=
+        dtagArray.read(raddr, io.read.valid && io.read.bits.way_en(w)).asUInt
+    }
+  } else {
+    io.resp_dtag := VecInit(Seq.fill(nWays)(0.U(rowDataTagBits.W)))
+  }
   io.read.ready := true.B
   io.write.ready := true.B
 }
@@ -902,11 +929,25 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
     }
     s2_data(w) := regs.asUInt
   }
+  val s2_dtag = Wire(Vec(nWays, Bits(rowDataTagBits.W)))
+  for (w <- 0 until nWays) {
+  val en = s1_clk_en && s1_tag_eq_way(w)
+  val dtagReg = RegEnable(data.io.resp_dtag(w), en)
+  s2_dtag(w) := dtagReg
+  }
+  val s2_dtag_muxed = Mux1H(s2_tag_match_way, s2_dtag)
   val s2_data_muxed = Mux1H(s2_tag_match_way, s2_data)
   val s2_data_decoded = (0 until rowWords).map(i => dECC.decode(s2_data_muxed(encDataBits*(i+1)-1,encDataBits*i)))
   val s2_data_corrected = s2_data_decoded.map(_.corrected).asUInt
   val s2_data_uncorrected = s2_data_decoded.map(_.uncorrected).asUInt
   val s2_word_idx = if(doNarrowRead) 0.U else s2_req.addr(log2Up(rowWords*coreDataBytes)-1,log2Up(wordBytes))
+  val s2_dtag_word_idx = if (rowWords == 1) 0.U else s2_req.addr(rowOffBits - 1, wordOffBits)
+
+  val s2_dtag_words = VecInit.tabulate(rowWords) { i =>
+  s2_dtag_muxed((i + 1) * dataTagBits - 1, i * dataTagBits)
+  }
+
+  val s2_dtag_word = s2_dtag_words(s2_dtag_word_idx)
   val s2_data_correctable = s2_data_decoded.map(_.correctable).asUInt(s2_word_idx)
 
   // store/amo hits
@@ -914,12 +955,22 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   val amoalu = Module(new AMOALU(xLen))
   when ((s2_valid || s2_replay) && (isWrite(s2_req.cmd) || s2_data_correctable)) {
     s3_req := s2_req
-    s3_req.data := Mux(s2_data_correctable, s2_data_corrected, amoalu.io.out)
+    s3_req.data := Mux(s2_req.cmd === M_TGWR,s2_req.data,Mux(s2_data_correctable, s2_data_corrected, amoalu.io.out))
     s3_way := s2_tag_match_way
   }
 
   writeArb.io.in(0).bits.addr := s3_req.addr
-  writeArb.io.in(0).bits.wmask := UIntToOH(s3_req.addr.extract(rowOffBits-1,offsetlsb))
+  val s3_tag_write = s3_req.cmd === M_TGWR
+  val s3_word_mask = UIntToOH(s3_req.addr.extract(rowOffBits-1, offsetlsb))
+
+  writeArb.io.in(0).bits.wmask :=
+  Mux(s3_tag_write, 0.U(rowWords.W), s3_word_mask)
+
+  writeArb.io.in(0).bits.dtag_wmask :=
+  Mux(s3_tag_write, s3_word_mask, 0.U(rowWords.W))
+
+  writeArb.io.in(0).bits.dtag :=
+  Fill(rowWords, s3_req.data(dataTagBits - 1, 0))
   writeArb.io.in(0).bits.data := Fill(rowWords, s3_req.data)
   writeArb.io.in(0).valid := s3_valid
   writeArb.io.in(0).bits.way_en :=  s3_way
@@ -985,6 +1036,13 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   writeArb.io.in(1).bits.way_en := mshrs.io.refill.way_en
   writeArb.io.in(1).bits.wmask := ~0.U(rowWords.W)
   writeArb.io.in(1).bits.data := tl_out.d.bits.data(encRowBits-1,0)
+  if (useTagMem) {
+    writeArb.io.in(1).bits.dtag_wmask := ~0.U(rowWords.W)
+    writeArb.io.in(1).bits.dtag := tl_out.d.bits.user(TLDataTag)
+  } else {
+    writeArb.io.in(1).bits.dtag_wmask := 0.U
+    writeArb.io.in(1).bits.dtag := 0.U
+  }
   data.io.read <> readArb.io.out
   readArb.io.out.ready := !tl_out.d.valid || tl_out.d.ready // insert bubble if refill gets blocked
   tl_out.e <> mshrs.io.mem_finish
@@ -997,6 +1055,7 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   metaReadArb.io.in(3) <> wb.io.meta_read
   readArb.io.in(2) <> wb.io.data_req
   wb.io.data_resp := s2_data_corrected
+  wb.io.data_tag_resp := s2_dtag_muxed
   TLArbiter.lowest(edge, tl_out.c, wb.io.release, prober.io.rep)
 
   // store->load bypassing
@@ -1006,7 +1065,7 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
     ((s2_valid_masked || s2_replay) && !s2_sc_fail, s2_req, amoalu.io.out),
     (s3_valid, s3_req, s3_req.data),
     (s4_valid, s4_req, s4_req.data)
-  ).map(r => (r._1 && (s1_addr >> wordOffBits === r._2.addr >> wordOffBits) && isWrite(r._2.cmd), r._3))
+  ).map(r => (r._1 && (s1_addr >> wordOffBits === r._2.addr >> wordOffBits) && isWrite(r._2.cmd) && r._2.cmd =/= M_TGWR, r._3))
   val s2_store_bypass_data = Reg(Bits(coreDataBits.W))
   val s2_store_bypass = Reg(Bool())
   when (s1_clk_en) {
@@ -1016,6 +1075,29 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
       s2_store_bypass := true.B
     }
   }
+  val tagBypasses = List(
+    ((s2_valid_masked || s2_replay) && !s2_sc_fail, s2_req),
+    (s3_valid, s3_req),
+    (s4_valid, s4_req)
+  ).map(r => (
+    r._1 &&
+    ((s1_addr >> 3) === (r._2.addr >> 3)) &&
+    (r._2.cmd === M_TGWR),
+    r._2.data(dataTagBits - 1, 0)
+  ))
+
+  val s2_tag_bypass = Reg(Bool())
+  val s2_tag_bypass_data = Reg(Bits(dataTagBits.W))
+  when (s1_clk_en) {
+    s2_tag_bypass := false.B
+    when (tagBypasses.map(_._1).reduce(_ || _)) {
+      s2_tag_bypass_data := PriorityMux(tagBypasses)
+      s2_tag_bypass := true.B
+    }
+  }
+
+  val s2_dtag_effective =
+    Mux(s2_tag_bypass, s2_tag_bypass_data, s2_dtag_word)
 
   // load data subword mux/sign extension
   val s2_data_word_prebypass = s2_data_uncorrected >> Cat(s2_word_idx, 0.U(log2Up(coreDataBits).W))
@@ -1063,7 +1145,7 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
   cache_resp.bits.data_raw := s2_data_word
   cache_resp.bits.mask := s2_req.mask
   cache_resp.bits.has_data := isRead(s2_req.cmd)
-  cache_resp.bits.data := loadgen.data | s2_sc_fail
+  cache_resp.bits.data := Mux(s2_req.cmd === M_TGRD,s2_dtag_effective.pad(coreDataBits),loadgen.data | s2_sc_fail)
   cache_resp.bits.store_data := s2_req.data
   cache_resp.bits.replay := s2_replay
 
@@ -1074,7 +1156,7 @@ class NonBlockingDCacheModule(outer: NonBlockingDCache) extends HellaCacheModule
 
   io.cpu.s2_nack := s2_valid && s2_nack
   io.cpu.resp := Mux(mshrs.io.resp.ready, uncache_resp, cache_resp)
-  io.cpu.resp.bits.data_word_bypass := loadgen.wordData
+  io.cpu.resp.bits.data_word_bypass :=Mux(!mshrs.io.resp.ready && (s2_req.cmd === M_TGRD),s2_dtag_effective.pad(coreDataBits),loadgen.wordData)
   io.cpu.resp.bits.data_raw := s2_data_word
   io.cpu.ordered := mshrs.io.fence_rdy && !s1_valid && !s2_valid
   io.cpu.store_pending := mshrs.io.store_pending

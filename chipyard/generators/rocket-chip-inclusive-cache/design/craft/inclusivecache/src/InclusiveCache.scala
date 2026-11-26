@@ -76,7 +76,11 @@ class InclusiveCache(
     clientFn  = { _ => TLClientPortParameters(Seq(TLClientParameters(
       name          = s"L${cache.level} InclusiveCache",
       sourceId      = IdRange(0, InclusiveCacheParameters.out_mshrs(cache, micro)),
-      supportsProbe = xfer)))
+      supportsProbe = xfer)),
+      requestFields =
+        if (cache.tagBits > 0) Seq(TLDataTagField(cache.beatBytes, cache.tagBits)) else Nil,
+      responseKeys =
+        if (cache.tagBits > 0) Seq(TLDataTag) else Nil)
     },
     managerFn = { m => TLManagerPortParameters(
       managers = m.managers.map { m => m.copy(
@@ -95,6 +99,8 @@ class InclusiveCache(
       },
       beatBytes  = cache.beatBytes,
       endSinkId  = InclusiveCacheParameters.all_mshrs(cache, micro),
+      requestKeys = if (cache.tagBits > 0) Seq(TLDataTag) else Nil,
+      responseFields = if (cache.tagBits > 0) Seq(TLDataTagField(cache.beatBytes, cache.tagBits))else Nil,
       minLatency = 2)
     })
 

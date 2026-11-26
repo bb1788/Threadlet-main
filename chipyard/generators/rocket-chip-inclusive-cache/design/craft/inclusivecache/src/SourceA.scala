@@ -55,4 +55,5 @@ class SourceA(params: InclusiveCacheParameters) extends Module
   a.bits.mask    := ~0.U(params.outer.manager.beatBytes.W)
   a.bits.data    := 0.U
   a.bits.corrupt := false.B
+  a.bits.user := 0.U.asTypeOf(a.bits.user)
 }

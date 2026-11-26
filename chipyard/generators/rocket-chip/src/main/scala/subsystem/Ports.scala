@@ -23,7 +23,7 @@ import freechips.rocketchip.resources.{
 import freechips.rocketchip.tilelink.{
   TLXbar, RegionReplicator, ReplicatedRegion, TLWidthWidget, TLFilter, TLToAXI4, TLBuffer,
   TLFIFOFixer, TLSlavePortParameters, TLManagerNode, TLSlaveParameters, TLClientNode,
-  TLSourceShrinker, TLMasterParameters, TLMasterPortParameters
+  TLSourceShrinker, TLMasterParameters, TLMasterPortParameters,TLTagMemoryAdapter, TLCacheCork, TLTempNode, TagMemoryLayoutKey
 }
 import freechips.rocketchip.util.StringToAugmentedString
 
@@ -77,7 +77,21 @@ trait CanHaveMasterAXI4MemPort { this: BaseSubsystem =>
   }).toList.flatten)
 
   for (i <- 0 until memAXI4Node.portParams.size) {
+
     val mem_bypass_xbar = mbus { TLXbar() }
+
+    val tagMemoryNode = p(TagMemoryLayoutKey) match {
+      case Some(_) =>
+        mbus {
+          LazyModule(new TLTagMemoryAdapter(
+            nSets = 64,
+            nWays = 4,
+            blockBytes = mbus.blockBytes
+          )).node
+        }
+      case None => TLTempNode()
+    }
+
 
     // Create an incoherent alias for the AXI4 memory
     memPortParamsOpt.foreach(memPortParams => {
@@ -111,6 +125,7 @@ trait CanHaveMasterAXI4MemPort { this: BaseSubsystem =>
         := AXI4IdIndexer(idBits)
         := TLToAXI4()
         := TLWidthWidget(mbus.beatBytes)
+        := tagMemoryNode
         := mem_bypass_xbar
         := _
       )

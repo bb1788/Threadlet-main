@@ -35,6 +35,7 @@ class SinkCResponse(params: InclusiveCacheParameters) extends InclusiveCacheBund
 class PutBufferCEntry(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
   val data = UInt(params.inner.bundle.dataBits.W)
+  val dtag = UInt((math.max(1, (params.inner.manager.beatBytes / 8) * params.cache.tagBits)).W)
   val corrupt = Bool()
 }
 
@@ -96,6 +97,12 @@ class SinkC(params: InclusiveCacheParameters) extends Module
     val bs_adr = Wire(chiselTypeOf(io.bs_adr))
     io.bs_adr <> Queue(bs_adr, 1, pipe=true)
     io.bs_dat.data   := RegEnable(c.bits.data,    bs_adr.fire)
+    io.bs_dat.dtagWrite := true.B
+    if (params.cache.tagBits > 0) {
+      io.bs_dat.dtag := RegEnable(c.bits.user(TLDataTag), bs_adr.fire)
+    } else {
+      io.bs_dat.dtag := 0.U
+    }
     bs_adr.valid     := resp && (!first || (c.valid && hasData))
     bs_adr.bits.noop := !c.valid
     bs_adr.bits.way  := io.way
@@ -152,6 +159,11 @@ class SinkC(params: InclusiveCacheParameters) extends Module
 
     putbuffer.io.push.bits.index := put
     putbuffer.io.push.bits.data.data    := c.bits.data
+    if (params.cache.tagBits > 0) {
+      putbuffer.io.push.bits.data.dtag := c.bits.user(TLDataTag)
+    } else {
+      putbuffer.io.push.bits.data.dtag := 0.U
+    }
     putbuffer.io.push.bits.data.corrupt := c.bits.corrupt
 
     // Grant access to pop the data

@@ -112,7 +112,9 @@ class WithInclusiveCache(
         hintsSkipProbe = hintsSkipProbe,
         pinEnable = pinEnable,
         pinBase = pinBase,
-        pinSize = pinSize),
+        pinSize = pinSize,
+        tagBits = if (p(freechips.rocketchip.rocket.UseTagMem))
+          p(freechips.rocketchip.rocket.TagBits) else 0),
       InclusiveCacheMicroParameters(
         writeBytes = writeBytes,
         portFactor = portFactor,

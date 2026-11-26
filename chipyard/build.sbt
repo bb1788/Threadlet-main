@@ -145,6 +145,7 @@ lazy val diplomacy = freshProject("diplomacy", file("generators/diplomacy/diplom
 
 lazy val rocketchip = freshProject("rocketchip", rocketChipDir)
   .dependsOn(hardfloat, rocketMacros, diplomacy, cde)
+  .settings(Test / scalaSource := baseDirectory.value / "test" / "scala")
   .settings(commonSettings)
   .settings(chiselSettings)
   .settings(scalaTestSettings)

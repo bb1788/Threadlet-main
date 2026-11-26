@@ -44,14 +44,22 @@ class BankedStoreOuterAddress(params: InclusiveCacheParameters) extends BankedSt
 class BankedStoreInnerAddress(params: InclusiveCacheParameters) extends BankedStoreAddress(true, params)
 class BankedStoreInnerAddressRW(params: InclusiveCacheParameters) extends BankedStoreInnerAddress(params) with BankedStoreRW
 
-abstract class BankedStoreData(val inner: Boolean, params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
+abstract class BankedStoreData(val inner: Boolean, params: InclusiveCacheParameters)
+    extends InclusiveCacheBundle(params)
 {
-  val data = UInt(((if (inner) params.inner.manager.beatBytes else params.outer.manager.beatBytes)*8).W)
+  val beatBytes =
+    if (inner) params.inner.manager.beatBytes
+    else params.outer.manager.beatBytes
+
+  require(params.cache.tagBits == 0 || beatBytes % 8 == 0)
+
+  val data = UInt((beatBytes * 8).W)
+  val dtag = UInt((max(1, (beatBytes / 8) * params.cache.tagBits)).W)
 }
 
 class BankedStoreOuterData(params: InclusiveCacheParameters) extends BankedStoreData(false, params)
 class BankedStoreInnerData(params: InclusiveCacheParameters) extends BankedStoreData(true,  params)
-class BankedStoreInnerPoison(params: InclusiveCacheParameters) extends BankedStoreInnerData(params)
+class BankedStoreInnerPoison(params: InclusiveCacheParameters) extends BankedStoreInnerData(params) {val dtagWrite = Bool()}
 class BankedStoreOuterPoison(params: InclusiveCacheParameters) extends BankedStoreOuterData(params)
 class BankedStoreInnerDecoded(params: InclusiveCacheParameters) extends BankedStoreInnerData(params)
 class BankedStoreOuterDecoded(params: InclusiveCacheParameters) extends BankedStoreOuterData(params)
@@ -73,6 +81,7 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
 
   val innerBytes = params.inner.manager.beatBytes
   val outerBytes = params.outer.manager.beatBytes
+  val writeBytes = params.micro.writeBytes
   val rowBytes = params.micro.portFactor * max(innerBytes, outerBytes)
   require (rowBytes < params.cache.sizeBytes)
   val rowEntries = params.cache.sizeBytes / rowBytes
@@ -89,6 +98,20 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
         data = UInt(codeBits.W)
       )
   }
+
+  require(params.cache.tagBits == 0 || writeBytes % 8 == 0)
+  val tagCodeBits = (writeBytes / 8) * params.cache.tagBits
+
+  val cc_tag_banks = if (params.cache.tagBits > 0) {
+    Seq.tabulate(numBanks) { i =>
+      DescribedSRAM(
+        name = s"cc_tag_banks_$i",
+        desc = "Banked Store data tags",
+        size = rowEntries,
+        data = UInt(tagCodeBits.W)
+      )
+    }
+  } else Nil
   // These constraints apply on the port priorities:
   //  sourceC > sinkD     outgoing Release > incoming Grant      (we start eviction+refill concurrently)
   //  sinkC > sourceC     incoming ProbeAck > outgoing ProbeAck  (we delay probeack writeback by 1 cycle for QoR)
@@ -113,15 +136,23 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
     val bankSum  = UInt(numBanks.W) // OR of all higher priority bankSels
     val bankEn   = UInt(numBanks.W) // ports actually activated by request
     val data     = Vec(numBanks, UInt(codeBits.W))
+    val dtag = Vec(numBanks, UInt(max(1, tagCodeBits).W))
   }
 
-  def req[T <: BankedStoreAddress](b: DecoupledIO[T], write: Bool, d: UInt): Request = {
+  def req[T <: BankedStoreAddress](b: DecoupledIO[T], write: Bool, d: UInt , t: UInt): Request = {
     val beatBytes = if (b.bits.inner) innerBytes else outerBytes
     val ports = beatBytes / params.micro.writeBytes
     val bankBits = log2Ceil(numBanks / ports)
     val words = Seq.tabulate(ports) { i =>
       val data = d((i + 1) * 8 * params.micro.writeBytes - 1, i * 8 * params.micro.writeBytes)
       data
+    }
+    val tags = if (params.cache.tagBits > 0) {
+      Seq.tabulate(ports) { i =>
+        t((i + 1) * tagCodeBits - 1, i * tagCodeBits)
+      }
+    } else {
+      Seq.fill(ports)(0.U(1.W))
     }
     val a = if (params.cache.blockBytes == beatBytes) Cat(b.bits.way, b.bits.set) else Cat(b.bits.way, b.bits.set, b.bits.beat)
     val m = b.bits.mask
@@ -136,7 +167,7 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
     out.bankSel  := Mux(b.valid, FillInterleaved(ports, select) & Fill(numBanks/ports, m), 0.U)
     out.bankEn   := Mux(b.bits.noop, 0.U, out.bankSel & FillInterleaved(ports, ready))
     out.data     := Seq.fill(numBanks/ports) { words }.flatten
-
+    out.dtag := Seq.fill(numBanks / ports) { tags }.flatten
     out
   }
 
@@ -145,11 +176,14 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   val W = true.B
   val R = false.B
 
-  val sinkC_req    = req(io.sinkC_adr,    W, io.sinkC_dat.data)
-  val sinkD_req    = req(io.sinkD_adr,    W, io.sinkD_dat.data)
-  val sourceC_req  = req(io.sourceC_adr,  R, outerData)
-  val sourceD_rreq = req(io.sourceD_radr, R, innerData)
-  val sourceD_wreq = req(io.sourceD_wadr, W, io.sourceD_wdat.data)
+  val innerTagZero = 0.U.asTypeOf(io.sourceD_rdat.dtag)
+  val outerTagZero = 0.U.asTypeOf(io.sourceC_dat.dtag)
+
+  val sinkC_req    = req(io.sinkC_adr,    W, io.sinkC_dat.data,    io.sinkC_dat.dtag)
+  val sinkD_req    = req(io.sinkD_adr,    W, io.sinkD_dat.data,    io.sinkD_dat.dtag)
+  val sourceC_req  = req(io.sourceC_adr,  R, outerData,             outerTagZero)
+  val sourceD_rreq = req(io.sourceD_radr, R, innerData,             innerTagZero)
+  val sourceD_wreq = req(io.sourceD_wadr, W, io.sourceD_wdat.data, io.sourceD_wdat.dtag)
 
   // See the comments above for why this prioritization is used
   val reqs = Seq(sinkC_req, sourceC_req, sinkD_req, sourceD_wreq, sourceD_rreq)
@@ -187,6 +221,34 @@ class BankedStore(params: InclusiveCacheParameters) extends Module
   }.grouped(innerBytes/params.micro.writeBytes).toList.transpose.map(s => s.reduce(_|_))
 
   io.sourceD_rdat.data := Cat(decodeD.reverse)
+
+  if (params.cache.tagBits > 0) {
+    val tagRegout = VecInit(cc_tag_banks.zipWithIndex.map { case (b, i) =>
+      val en  = reqs.map(_.bankEn(i)).reduce(_ || _)
+      val sel = reqs.map(_.bankSel(i))
+      val wen = PriorityMux(sel, reqs.map(_.wen))
+      // reqs 顺序：sinkC、sourceC、sinkD、sourceD_w、sourceD_r
+      val tagWen = PriorityMux(sel,Seq(true.B, false.B, true.B, io.sourceD_wdat.dtagWrite, false.B))
+      val idx = PriorityMux(sel, reqs.map(_.index))
+      val tag = PriorityMux(sel, reqs.map(_.dtag(i)))
+
+      when (tagWen && en) { b.write(idx, tag) }
+      RegEnable(b.read(idx, !wen && en), RegNext(!wen && en))
+    })
+
+    val tagDecodeC = tagRegout.zipWithIndex.map {
+      case (r, i) => Mux(regsel_sourceC(i), r, 0.U)
+    }.grouped(outerBytes / writeBytes).toList.transpose.map(s => s.reduce(_ | _))
+    io.sourceC_dat.dtag := Cat(tagDecodeC.reverse)
+
+    val tagDecodeD = tagRegout.zipWithIndex.map {
+      case (r, i) => Mux(regsel_sourceD(i), r, 0.U)
+    }.grouped(innerBytes / writeBytes).toList.transpose.map(s => s.reduce(_ | _))
+    io.sourceD_rdat.dtag := Cat(tagDecodeD.reverse)
+  } else {
+    io.sourceC_dat.dtag := 0.U
+    io.sourceD_rdat.dtag := 0.U
+  }
 
   private def banks = cc_banks.map("\"" + _.pathName + "\"").mkString(",")
   def json: String = s"""{"widthBytes":${params.micro.writeBytes},"mem":[${banks}]}"""
